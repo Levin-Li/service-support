@@ -514,7 +514,7 @@ RBAC 的组织树默认实现会复制组织节点，避免污染输入对象；
 
 `com.levin.commons.distributedlock` 是参考 Lock4j 声明式分布式锁能力、基于 Redisson 实现的组件。它不是 Lock4j 原组件，不直接兼容 `@Lock4j` 的注解、配置或锁 Key；从 Lock4j 迁移时应核对锁命名、等待时间、固定租期、失败处理与事务边界。
 
-使用方提供 `RedissonClient`，并通过 `@Import(DistributedLockConfiguration.class)` 启用，业务方法示例：
+Spring Boot 应用中存在 `RedissonClient` 时组件自动加载；使用方需提供 Redisson 和 AspectJ 依赖及 `RedissonClient`。业务方法示例：
 
 ```java
 @Operation(summary = "订单支付")

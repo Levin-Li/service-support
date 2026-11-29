@@ -2,12 +2,9 @@
 
 本组件参考 Lock4j 的声明式分布式锁能力，基于 Redisson 自行实现，用于在本项目中替代相关使用场景；它不是 Lock4j 原组件，也不直接兼容 `@Lock4j` 的注解或配置。迁移时必须核对锁 Key、等待时间、固定租期、异常及事务边界。
 
-应用提供 `RedissonClient` 并导入 `DistributedLockConfiguration`，以及 Spring AOP、AspectJ 和事务依赖。Redisson 与 AspectJ 在本项目中为 provided 依赖，使用方需显式提供。注解和程序式接口位于独立包 `com.levin.commons.distributedlock`。
+Spring Boot 应用中存在 `RedissonClient` 时通过自动配置启用组件；未提供 Redisson 或 `RedissonClient` 时不启用。使用方还需提供 Spring AOP、AspectJ 和事务依赖。Redisson 与 AspectJ 在本项目中为 provided 依赖，使用方需显式提供。注解和程序式接口位于独立包 `com.levin.commons.distributedlock`。
 
 ```java
-@Import(DistributedLockConfiguration.class)
-class LockConfig { }
-
 @Operation(summary = "订单支付")
 @DistributedLock(prefix = "", group = "tenant:#{#tenantId}:order", key = "#orderId",
         acquireTimeout = 3, expire = 30, timeUnit = TimeUnit.SECONDS)

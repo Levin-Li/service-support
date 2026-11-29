@@ -10,6 +10,13 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.TimeUnit;
@@ -18,6 +25,53 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DistributedLockTest {
+    @Test void bootAutomaticallyLoadsWhenClientIsPresent() {
+        try (var context = new SpringApplicationBuilder(BootApp.class)
+                .web(WebApplicationType.NONE)
+                .initializers(application -> ((org.springframework.context.support.GenericApplicationContext) application)
+                        .registerBean(RedissonClient.class, () -> client(lock(new AtomicInteger(), false, new AtomicInteger()), new AtomicReference<>())))
+                .run()) {
+            assertEquals(1, context.getBeansOfType(DistributedLockService.class).size());
+        }
+    }
+
+    @Test void bootDoesNotLoadWithoutRedissonClient() {
+        try (var context = new SpringApplicationBuilder(BootApp.class).web(WebApplicationType.NONE).run()) {
+            assertTrue(context.getBeansOfType(DistributedLockService.class).isEmpty());
+        }
+    }
+
+    @Test void bootLoadsAfterClientAutoConfigurationAndAppliesAdvisor() {
+        try (var context = new SpringApplicationBuilder(BootWithAutoClient.class).web(WebApplicationType.NONE).run()) {
+            assertEquals(1, context.getBeansOfType(DistributedLockService.class).size());
+            assertThrows(LockAcquireException.class, () -> context.getBean(Example.class).pay(1L, 2L));
+        }
+    }
+
+    @Test void followsRedissonBootAutoConfigurations() {
+        var after = DistributedLockConfiguration.class.getAnnotation(AutoConfiguration.class).afterName();
+        assertTrue(java.util.List.of(after).contains("org.redisson.spring.starter.RedissonAutoConfigurationV4"));
+        assertTrue(java.util.List.of(after).contains("org.redisson.spring.starter.RedissonAutoConfigurationV2"));
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    static class BootApp { }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @ImportAutoConfiguration(TestClientAutoConfiguration.class)
+    static class BootWithAutoClient {
+        @Bean Example testLockedExample() { return new Example(); }
+    }
+
+    @AutoConfiguration(before = DistributedLockConfiguration.class)
+    static class TestClientAutoConfiguration {
+        @Bean RedissonClient testRedissonClient() {
+            return client(lock(new AtomicInteger(), false, new AtomicInteger()), new AtomicReference<>());
+        }
+    }
+
     @Test void attemptsOnceAndUsesFixedLease() {
         AtomicInteger attempts = new AtomicInteger();
         RLock lock = lock(attempts, false, new AtomicInteger());

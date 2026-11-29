@@ -11,8 +11,10 @@ import org.springframework.aop.support.AopUtils;
 import org.springframework.aop.support.DefaultPointcutAdvisor;
 import org.springframework.aop.support.StaticMethodMatcherPointcut;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.EnableAspectJAutoProxy;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.core.BridgeMethodResolver;
 import org.springframework.core.DefaultParameterNameDiscoverer;
 import org.springframework.core.Ordered;
@@ -33,8 +35,10 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Future;
 import java.util.concurrent.Flow;
 
-/** 显式导入本配置以启用锁，应用需要提供 RedissonClient。 */
-@Configuration(proxyBeanMethods = false)
+/** 存在 RedissonClient 时自动配置分布式锁。 */
+@AutoConfiguration(afterName = {"org.redisson.spring.starter.RedissonAutoConfigurationV4", "org.redisson.spring.starter.RedissonAutoConfigurationV2", "org.redisson.spring.starter.RedissonAutoConfiguration"})
+@ConditionalOnClass(name = "org.redisson.api.RedissonClient")
+@ConditionalOnBean(type = "org.redisson.api.RedissonClient")
 @EnableAspectJAutoProxy
 public class DistributedLockConfiguration {
     private static final Logger log = LoggerFactory.getLogger(DistributedLockConfiguration.class);
@@ -83,7 +87,7 @@ public class DistributedLockConfiguration {
             String remark = spec.remark();
             if (remark.isBlank()) {
                 Operation operation = AnnotatedElementUtils.findMergedAnnotation(method, Operation.class);
-                if (operation == null || operation.summary().isBlank()) operation = AnnotatedUtils.operationOnInterfaces(invoked, targetClass);
+                if (operation == null || operation.summary().isBlank()) operation = operationOnInterfaces(invoked, targetClass);
                 remark = operation != null && !operation.summary().isBlank()
                         ? operation.summary() + "：操作正在进行中，请稍后重试" : "操作正在进行中，请稍后重试";
             }
@@ -106,6 +110,19 @@ public class DistributedLockConfiguration {
 
     private static String encode(String value) {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Operation operationOnInterfaces(Method method, Class<?> targetClass) {
+        Operation operation = AnnotatedElementUtils.findMergedAnnotation(method, Operation.class);
+        if (operation != null && !operation.summary().isBlank()) return operation;
+        for (Class<?> type : org.springframework.util.ClassUtils.getAllInterfacesForClassAsSet(targetClass)) {
+            try {
+                operation = AnnotatedElementUtils.findMergedAnnotation(
+                        type.getMethod(method.getName(), method.getParameterTypes()), Operation.class);
+                if (operation != null && !operation.summary().isBlank()) return operation;
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
     }
 
     private static String resolveGroup(SpelExpressionParser parser, String template, EvaluationContext context) {
