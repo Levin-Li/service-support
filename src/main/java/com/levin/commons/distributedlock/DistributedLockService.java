@@ -13,45 +13,50 @@ public final class DistributedLockService {
     public DistributedLockService(RedissonClient client) { this.client = client; }
 
     public Handle acquire(String key, long acquireTimeout, long expire, TimeUnit unit, String remark) {
+        return acquire(key, acquireTimeout, expire, unit, remark, null);
+    }
+
+    Handle acquire(String key, long acquireTimeout, long expire, TimeUnit unit, String remark, String method) {
+        String businessRemark = remark == null || remark.isBlank() ? "操作正在进行中，请稍后重试" : remark;
+        String context = "业务=" + businessRemark + "，锁标识=" + key + (method == null ? "" : "，方法=" + method);
         if (key == null || key.isBlank() || unit == null || expire <= 0
                 || unit.toMillis(expire) <= 1) {
-            throw new IllegalArgumentException("锁键、等待时间或租期无效（租期换算后必须大于 1 毫秒）");
+            throw new IllegalArgumentException("锁键、等待时间或租期无效（租期换算后必须大于 1 毫秒）：" + context);
         }
         RLock lock;
         try { lock = client.getLock(key); }
-        catch (RuntimeException e) { throw new LockBackendException("获取分布式锁对象失败", e); }
+        catch (RuntimeException e) { throw new LockBackendException("获取分布式锁对象失败：" + context, e); }
         if (Thread.currentThread().isInterrupted()) {
-            throw new LockInterruptedException(new InterruptedException("获取锁被中断"));
+            throw new LockInterruptedException(context, new InterruptedException("获取锁被中断"));
         }
         try {
             long wait = acquireTimeout <= 0 || unit.toMillis(acquireTimeout) == 0 ? 0 : acquireTimeout;
-            if (lock.tryLock(wait, expire, unit)) return new Handle(lock);
+            if (lock.tryLock(wait, expire, unit)) return new Handle(lock, context);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new LockInterruptedException(e);
+            throw new LockInterruptedException(context, e);
         } catch (RuntimeException e) {
-            throw new LockBackendException("获取分布式锁失败", e);
+            throw new LockBackendException("获取分布式锁失败：" + context, e);
         }
-        throw new LockAcquireException(remark == null || remark.isBlank() ? "操作正在进行中，请稍后重试" : remark);
+        throw new LockAcquireException("获取分布式锁失败：" + context);
     }
 
     public static final class Handle implements AutoCloseable {
         private final RLock lock;
-        private final Thread owner = Thread.currentThread();
+        private final String context;
         private boolean closed;
-        private Handle(RLock lock) { this.lock = lock; }
+        private Handle(RLock lock, String context) { this.lock = lock; this.context = context; }
         @Override public void close() {
-            if (Thread.currentThread() != owner) throw new IllegalStateException("锁必须由获取线程释放");
             if (closed) return;
             try {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
+                    closed = true;
                 } else {
-                    log.warn("释放分布式锁时当前线程已不再持有锁，锁可能已过期；业务执行结果需检查");
+                    log.warn("释放分布式锁时当前线程已不再持有锁，锁可能已过期；业务执行结果需检查：{}", context);
                 }
-                closed = true;
             } catch (RuntimeException e) {
-                throw new LockBackendException("释放分布式锁失败", e);
+                throw new LockBackendException("释放分布式锁失败：" + context, e);
             }
         }
     }

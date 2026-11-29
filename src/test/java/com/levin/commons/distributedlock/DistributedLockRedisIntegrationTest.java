@@ -4,6 +4,7 @@ import org.junit.jupiter.api.*;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -66,6 +67,104 @@ class DistributedLockRedisIntegrationTest {
             future.get(4, TimeUnit.SECONDS);
         } finally { worker.shutdownNow(); }
         try (var ignored = service.acquire(key, 0, 1, TimeUnit.SECONDS, "busy")) { }
+    }
+
+    @Test void wrongThreadCannotCloseHandleAndOwnerCanStillRelease() throws Exception {
+        String key = namespace + "wrong-thread";
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (var handle = service.acquire(key, 0, 10, TimeUnit.SECONDS, "busy")) {
+            assertTrue(worker.submit(() -> {
+                handle.close();
+                return client.getLock(key).isLocked();
+            }).get(5, TimeUnit.SECONDS));
+            assertTrue(client.getLock(key).isHeldByCurrentThread());
+        } finally {
+            worker.shutdownNow();
+        }
+        assertFalse(client.getLock(key).isLocked());
+    }
+
+    @Test void expiredOwnerCannotUnlockOtherThread() throws Exception {
+        String key = namespace + "expired-owner";
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        CountDownLatch acquired = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (var old = service.acquire(key, 0, 200, TimeUnit.MILLISECONDS, "busy")) {
+            Future<Boolean> currentOwner = worker.submit(() -> {
+                try (var handle = service.acquire(key, 3, 10, TimeUnit.SECONDS, "busy")) {
+                    acquired.countDown();
+                    if (!release.await(5, TimeUnit.SECONDS)) return false;
+                    return client.getLock(key).isHeldByCurrentThread();
+                }
+            });
+            assertTrue(acquired.await(4, TimeUnit.SECONDS));
+            old.close();
+            assertThrows(LockAcquireException.class, () -> service.acquire(key, 0, 2, TimeUnit.SECONDS, "busy"));
+            release.countDown();
+            assertTrue(currentOwner.get(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test void reentrantHandlesReleaseOneLevelEach() {
+        String key = namespace + "reentrant";
+        try (var outer = service.acquire(key, 0, 10, TimeUnit.SECONDS, "busy")) {
+            try (var inner = service.acquire(key, 0, 10, TimeUnit.SECONDS, "busy")) {
+                assertEquals(2, client.getLock(key).getHoldCount());
+            }
+            assertEquals(1, client.getLock(key).getHoldCount());
+        }
+        assertFalse(client.getLock(key).isLocked());
+    }
+
+    @Test void documentsRLockSameThreadOutOfOrderHandleLimitation() throws Exception {
+        String key = namespace + "same-thread-after-expiry";
+        try (var old = service.acquire(key, 0, 100, TimeUnit.MILLISECONDS, "busy")) {
+            Thread.sleep(250);
+            try (var current = service.acquire(key, 0, 10, TimeUnit.SECONDS, "busy")) {
+                old.close();
+                // 普通 RLock 以线程标识所有权；旧句柄与同线程重新获取的锁无法区分。
+                assertFalse(client.getLock(key).isHeldByCurrentThread());
+            }
+        }
+    }
+
+    @Test void annotationNestedCallAfterExpiryClosesInnerBeforeOuter() throws InterruptedException {
+        String id = namespace + "annotation-nested";
+        try (var context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(RedissonClient.class, () -> client, definition -> definition.setDestroyMethodName(""));
+            context.registerBean(InnerService.class);
+            context.registerBean(OuterService.class, () -> new OuterService(context.getBean(InnerService.class)));
+            context.register(DistributedLockConfiguration.class);
+            context.refresh();
+            assertEquals("done", context.getBean(OuterService.class).execute(id));
+            assertFalse(client.getLock(annotationKey(id)).isLocked());
+        }
+    }
+
+    private static String annotationKey(String id) {
+        var encoder = Base64.getUrlEncoder().withoutPadding();
+        return ":" + encoder.encodeToString("order".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + ":" + encoder.encodeToString(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    static class OuterService {
+        private final InnerService inner;
+        OuterService(InnerService inner) { this.inner = inner; }
+
+        @DistributedLock(prefix = "", group = "order", key = "#p0", expire = 100, timeUnit = TimeUnit.MILLISECONDS)
+        public String execute(String id) throws InterruptedException {
+            Thread.sleep(250);
+            inner.execute(id);
+            return "done";
+        }
+    }
+
+    static class InnerService {
+        @DistributedLock(prefix = "", group = "order", key = "#p0", expire = 10, timeUnit = TimeUnit.SECONDS)
+        public void execute(String id) { }
     }
 
     @Test void concurrentContentionIsExclusive() throws Exception {

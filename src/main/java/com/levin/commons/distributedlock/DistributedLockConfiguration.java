@@ -60,27 +60,34 @@ public class DistributedLockConfiguration {
             Method invoked = invocation.getMethod();
             Method method = BridgeMethodResolver.findBridgedMethod(AopUtils.getMostSpecificMethod(invoked, targetClass));
             DistributedLock spec = findAnnotation(invoked, targetClass);
+            String methodContext = "方法=" + method.toGenericString() + "，分组表达式=" + spec.group() + "，业务备注=" + spec.remark();
             if (TransactionSynchronizationManager.isActualTransactionActive()) {
-                throw new IllegalStateException("分布式锁不能在已有事务内获取，请将锁置于事务外层");
+                throw new IllegalStateException("分布式锁不能在已有事务内获取，请将锁置于事务外层：" + methodContext);
             }
             if (AnnotatedElementUtils.hasAnnotation(method, org.springframework.scheduling.annotation.Async.class)
                     || AnnotatedElementUtils.hasAnnotation(invoked, org.springframework.scheduling.annotation.Async.class)
                     || AnnotatedElementUtils.hasAnnotation(targetClass, org.springframework.scheduling.annotation.Async.class)) {
-                throw new IllegalStateException("分布式锁不支持异步方法");
+                throw new IllegalStateException("分布式锁不支持异步方法：" + methodContext);
             }
             Class<?> returnType = method.getReturnType();
             if (Future.class.isAssignableFrom(returnType) || CompletionStage.class.isAssignableFrom(returnType)
                     || Flow.Publisher.class.isAssignableFrom(returnType)
                     || implementsReactivePublisher(returnType)) {
-                throw new IllegalStateException("分布式锁仅支持同步方法");
+                throw new IllegalStateException("分布式锁仅支持同步方法：" + methodContext);
             }
             var context = new MethodBasedEvaluationContext(invocation.getThis(), method, invocation.getArguments(),
                     new DefaultParameterNameDiscoverer());
             // 接口参数名可能与实现类参数名不同；位置参数始终可用。
-            String group = resolveGroup(parser, spec.group(), context);
-            Object keyValue = parser.parseExpression(spec.key()).getValue(context);
+            String group;
+            Object keyValue;
+            try {
+                group = resolveGroup(parser, spec.group(), context);
+                keyValue = parser.parseExpression(spec.key()).getValue(context);
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException("解析分布式锁分组或业务资源标识失败：" + methodContext, e);
+            }
             if (group == null || group.isBlank() || keyValue == null || keyValue.toString().isBlank()) {
-                throw new IllegalArgumentException("锁分组和业务资源标识不能为空");
+                throw new IllegalArgumentException("锁分组和业务资源标识不能为空：" + methodContext);
             }
             String prefix = spec.prefix().replace("${method}", targetClass.getName() + "." + method.getName());
             String lockKey = encode(prefix) + ":" + encode(group) + ":" + encode(keyValue.toString());
@@ -93,10 +100,11 @@ public class DistributedLockConfiguration {
             }
             DistributedLockService.Handle handle;
             try {
-                handle = service.acquire(lockKey, spec.acquireTimeout(), spec.expire(), spec.timeUnit(), remark);
+                handle = service.acquire(lockKey, spec.acquireTimeout(), spec.expire(), spec.timeUnit(), remark,
+                        method.toGenericString() + "，分组=" + group);
             } catch (LockAcquireException e) {
                 if (spec.throwExOnAcquireFailed()) throw e;
-                log.warn("获取分布式锁失败，已跳过业务方法并返回默认值：方法={}，备注={}", method.toGenericString(), remark);
+                log.warn("获取分布式锁失败，已跳过业务方法并返回默认值：方法={}，备注={}，分组={}，锁标识={}", method.toGenericString(), remark, group, lockKey);
                 return defaultReturnValue(returnType);
             }
             try (handle) {

@@ -21,6 +21,8 @@ public void pay(Long tenantId, Long orderId) { }
 
 锁 advisor 排在事务之前；进入时存在外层事务直接拒绝。仅适用于同步方法，Spring 代理自调用、私有方法及无法代理的 final 方法不会触发拦截，异步或响应式方法不支持。若其他切面改变执行线程或持有外层事务，应避免组合使用。固定租期过期后旧业务仍可能执行，关键写操作需数据库约束、条件更新或受保护资源校验 fencing token。
 
+已通过真实 Redis 验证一个边界：固定租期到期后，如果同一个线程在旧句柄关闭之前重新获取相同锁并提前关闭旧句柄，旧句柄可能释放新获取的锁。Redisson 的线程所有权检查不能区分同一线程的两次不同获取。编程式使用时必须严格按获取的逆序关闭句柄，不要交错关闭；注解仅管理自身的同步方法作用域，方法内部若混用未按顺序关闭的编程式句柄，仍有此风险。`documentsRLockSameThreadOutOfOrderHandleLimitation` 记录该行为，而非证明旧句柄受到隔离。
+
 ## 真实 Redis 验证
 
 `DistributedLockRedisIntegrationTest` 仅在设置 `DISTRIBUTED_LOCK_TEST_REDIS` 指向独立测试 Redis 时执行。测试使用随机前缀的短期测试锁；不要指向生产环境。先执行 `mvn -Dmaven.test.skip=false test-compile`，再执行 `mvn -Dmaven.test.skip=false -Dtest=DistributedLockRedisIntegrationTest,DistributedLockTest org.apache.maven.plugins:maven-surefire-plugin:3.5.3:test`。

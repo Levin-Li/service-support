@@ -77,7 +77,8 @@ class DistributedLockTest {
         RLock lock = lock(attempts, false, new AtomicInteger());
         var service = new DistributedLockService(client(lock, new AtomicReference<>()));
         var error = assertThrows(LockAcquireException.class, () -> service.acquire("key", 0, 5, TimeUnit.SECONDS, "业务备注"));
-        assertEquals("业务备注", error.getMessage());
+        assertTrue(error.getMessage().contains("业务备注"));
+        assertTrue(error.getMessage().contains("key"));
         assertEquals(1, attempts.get());
     }
 
@@ -212,7 +213,11 @@ class DistributedLockTest {
             context.registerBean(RedissonClient.class, () -> client(badLock, new AtomicReference<>()));
             context.register(DistributedLockConfiguration.class, NullExample.class);
             context.refresh();
-            assertThrows(LockBackendException.class, () -> context.getBean(NullExample.class).nullable(1L));
+            var error = assertThrows(LockBackendException.class, () -> context.getBean(NullExample.class).nullable(1L));
+            assertTrue(error.getMessage().contains("明确业务备注"));
+            assertTrue(error.getMessage().contains("nullable"));
+            assertTrue(error.getMessage().contains("锁标识="));
+            assertTrue(error.getMessage().contains("分组=test"));
         }
         try (var context = new AnnotationConfigApplicationContext()) {
             context.registerBean(RedissonClient.class, () -> client(lock(new AtomicInteger(2), true, new AtomicInteger()), new AtomicReference<>()));
