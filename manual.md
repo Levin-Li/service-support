@@ -512,6 +512,25 @@ RBAC 的组织树默认实现会复制组织节点，避免污染输入对象；
 
 ### 13.3 分布式锁
 
+`com.levin.commons.distributedlock` 是参考 Lock4j 声明式分布式锁能力、基于 Redisson 实现的组件。它不是 Lock4j 原组件，不直接兼容 `@Lock4j` 的注解、配置或锁 Key；从 Lock4j 迁移时应核对锁命名、等待时间、固定租期、失败处理与事务边界。
+
+使用方提供 `RedissonClient`，并通过 `@Import(DistributedLockConfiguration.class)` 启用，业务方法示例：
+
+```java
+@Operation(summary = "订单支付")
+@DistributedLock(prefix = "", group = "tenant:#{#tenantId}:order", key = "#orderId",
+        acquireTimeout = 3, expire = 30, timeUnit = TimeUnit.SECONDS)
+public void pay(Long tenantId, Long orderId) { }
+```
+
+- 默认前缀 `${method}` 被替换为业务类全限定名和方法名；显式空前缀可供跨方法或跨应用共享锁。分组支持 SpEL 模板，key 使用 SpEL；最终 Redis Key 对前缀、分组和 key 分别编码。跨应用共享时必须使用同一套规则和 Redis 数据空间。
+- `acquireTimeout` 默认为 0；零、负数或不足 1 毫秒仅尝试一次，其他正数由 Redisson 在指定时间内等待。`expire` 默认 30 秒，为固定持锁期限；`timeUnit` 默认为秒，两个时间使用同一单位。租期换算后必须大于 1 毫秒；实际应按业务最长耗时配置。
+- 默认获取失败抛出异常。仅当显式设置 `throwExOnAcquireFailed = false` 时，才跳过业务、记录 WARN 并返回类型默认值：引用类型为 `null`，基本数值为 0，布尔为 `false`，字符为零字符，`void` 直接返回。**调用方必须理解并处理默认值**：它可能与正常结果相同，导致业务误判及难以排查的问题。Redis 故障和其他异常不被忽略。
+- 加锁方法应通过 Spring 代理调用；自调用、私有方法和无法代理的 final 方法不会触发锁。组件只支持同步方法，已有外层事务时拒绝获取，以避免事务尚未提交就释放锁。
+- 锁过期不会终止业务，关键写入仍需要数据库约束、条件更新或受保护资源校验 fencing token。`remark` 为空时依次使用方法 `@Operation.summary` 和默认备注。
+
+更完整的说明和测试方式见源码包 `com/levin/commons/distributedlock/README.md`。
+
 相关类：
 
 - `RedissonLockUtils`

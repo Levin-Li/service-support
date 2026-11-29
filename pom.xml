@@ -263,6 +263,13 @@
             <scope>test</scope>
         </dependency>
 
+        <!-- DistributedLockConfiguration 使用 Spring 的 AspectJ 自动代理。 -->
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
         <dependency>
             <groupId>org.redisson</groupId>
             <artifactId>redisson</artifactId>

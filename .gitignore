@@ -12,6 +12,15 @@ logs
 overlays
 out
 
-src/test
+/src/test/*
+!/src/test/java/
+/src/test/java/*
+!/src/test/java/com/
+/src/test/java/com/*
+!/src/test/java/com/levin/
+/src/test/java/com/levin/*
+!/src/test/java/com/levin/commons/
+/src/test/java/com/levin/commons/*
+!/src/test/java/com/levin/commons/distributedlock/
 
 .omx/
