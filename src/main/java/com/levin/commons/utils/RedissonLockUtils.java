@@ -35,37 +35,32 @@ public abstract class RedissonLockUtils {
 
         //分布式锁，不设定租借时间，由看门狗超机制自动续租
 
-        if (maxTimeout > 0) {
-
-            while (maxTimeout > 0
-                    && !lock.isHeldByCurrentThread()
-                    && !Thread.currentThread().isInterrupted()
-                    && !lock.tryLock(1, TimeUnit.MILLISECONDS)) {
-                //减少等待时间，每次等待1毫秒
-                maxTimeout--;
-            }
-
-        } else {
-            //尝试获取锁
-            if (!lock.tryLock()) {
-                return null;
-            }
+        // 每次调用都必须实际获取一次，包括当前线程已持有锁的重入情况。
+        boolean acquired;
+        try {
+            acquired = maxTimeout > 0
+                    ? lock.tryLock(maxTimeout, TimeUnit.MILLISECONDS)
+                    : lock.tryLock();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
         }
-
-        //如果还是没有获取到锁
-        if (!lock.isHeldByCurrentThread()) {
+        if (!acquired) {
             return null;
         }
 
         try {
             return task.call();
         } finally {
-            //  为了安全，会先校验是否持有锁再释放，防止
-            //  业务执行还没执行完，锁到期了。（此时没占用锁，再unlock就会报错）
-            //  主线程异常退出、或者假死
-            if (lock.isLocked()
-                    && lock.isHeldByCurrentThread()) {
-                lock.unlock();
+            // Redisson 同步调用会响应已设置的中断标志；清理后再释放，并恢复中断状态。
+            boolean interrupted = Thread.interrupted();
+            try {
+                // 锁可能已过期，只释放当前线程仍持有的锁。
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
             }
         }
     }

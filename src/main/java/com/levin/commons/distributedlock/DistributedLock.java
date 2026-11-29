@@ -8,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 @Documented
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
-@Schema(title = "分布式锁", description = "基于 Redisson 的固定租期分布式互斥锁")
+@Schema(title = "分布式锁", description = "基于 Redisson 的分布式互斥锁，支持固定租期或自动续期")
 public @interface DistributedLock {
     @Schema(title = "锁前缀", description = "${method} 替换为业务类全限定名和方法名；空字符串表示不使用前缀")
     String prefix() default "${method}";
@@ -22,7 +22,7 @@ public @interface DistributedLock {
     @Schema(title = "获取锁最大等待时间", description = "单位由 timeUnit 指定；默认 0，零、负数或不足 1 毫秒时只尝试一次，其他正数由 Redisson 等待并尝试获取")
     long acquireTimeout() default 0;
 
-    @Schema(title = "持锁超时时间", description = "单位由 timeUnit 指定，换算后必须大于 1 毫秒；到期后锁自动过期，不会终止业务，应按业务最长耗时配置")
+    @Schema(title = "持锁超时时间", description = "默认 30，单位由 timeUnit 指定；-1 使用 Redisson 看门狗自动续期，业务结束后释放，无法续期时锁最终过期；固定租期换算后须大于 1 毫秒，到期不会终止业务，应按业务最长耗时配置；0 和其他负数无效")
     long expire() default 30;
 
     @Schema(title = "时间单位", description = "获取锁最大等待时间和持锁超时时间共用的单位")

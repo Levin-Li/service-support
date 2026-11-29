@@ -15,6 +15,15 @@ public void pay(Long tenantId, Long orderId) { }
 
 `acquireTimeout` 默认为 0，零、负数或不足 1ms 时只尝试一次；注解在默认设置下失败立即抛出 `LockAcquireException`。其他正数由 Redisson 等待锁，等待到期仍未获取时按同一失败策略处理；普通 `RLock` 主要依靠发布订阅通知，并非固定间隔轮询。Redis 网络调用可能使实际耗时超过等待期限。`expire` 默认 30 秒，是固定租期，换算后必须大于 1ms，不使用看门狗续期；应按业务最长耗时配置，到期不会中断业务。释放时如果当前线程已不再持锁，会记录警告，但这不能阻止已过期的业务继续执行。重入使用 Redisson 的语义，内层加锁可刷新租期，勿假定嵌套加锁后外层的到期时间不变。
 
+耗时不确定时可以显式使用 `expire = -1`。此模式调用不指定租期的 Redisson `tryLock`，由看门狗在持锁期间续期，方法结束后正常释放。看门狗超时由 `RedissonClient` 的 `lockWatchdogTimeout` 控制（默认 30 秒），它不是方法执行时间上限；进程终止或长时间无法续期后锁会过期。自动续期不能保证在网络故障、长时间停顿或故障切换期间绝不丢锁，关键业务仍需幂等或数据层保护。`expire = 0` 和除 -1 外的负数无效；同线程重入同一把锁时避免混用固定租期和自动续期。
+
+```java
+@DistributedLock(group = "report", key = "#reportId", expire = -1)
+public void generateReport(Long reportId) { }
+```
+
+`AbstractDistributionJob` 使用不指定租期的 Redisson 锁，并在任务退出前等待已提交的异步记录处理。`timeoutMs` 不会中断这些记录处理，线程被中断时也会等它们完成再释放锁并保留中断状态。异步执行器必须实际执行任务或在拒绝时抛异常；静默丢弃任务或使用导致线程池互相等待的执行方式会使任务无法结束。
+
 竞争超时时依次使用显式 remark、方法或接口的 `@Operation.summary`、默认备注；后端故障和线程中断使用不同异常。`DistributedLockService.acquire` 供程序式用法，接收的是已经构造好的完整 Redis 键，必须在获取锁的线程关闭句柄。
 
 注解默认在竞争获取失败时抛出异常。只有显式设置 `throwExOnAcquireFailed = false` 时，才在竞争失败后跳过业务方法并记录 WARN 日志：引用类型返回 `null`，基本数值类型返回 0，`boolean` 返回 `false`，`char` 返回零字符，`void` 直接返回。**设置为 false 前，必须清楚理解并处理这些默认值**：返回值可能与业务正常结果相同；如果调用方误认为业务已执行，或者没有正确处理返回值，可能引发其他业务异常，且问题难以排查。Redis 故障、线程中断、配置异常和业务异常仍然抛出。程序式接口仍然抛出 `LockAcquireException`。

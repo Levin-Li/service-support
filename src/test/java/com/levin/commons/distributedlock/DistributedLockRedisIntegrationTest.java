@@ -1,5 +1,7 @@
 package com.levin.commons.distributedlock;
 
+import com.levin.commons.service.support.AbstractDistributionJob;
+import com.levin.commons.utils.RedissonLockUtils;
 import org.junit.jupiter.api.*;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
@@ -9,6 +11,8 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** 仅在显式提供独立测试 Redis 地址时执行。 */
@@ -22,6 +26,7 @@ class DistributedLockRedisIntegrationTest {
         Assumptions.assumeTrue(address != null && !address.isBlank(), "需要独立的测试 Redis");
         Config config = new Config();
         config.setThreads(8).setNettyThreads(8);
+        config.setLockWatchdogTimeout(1200);
         config.useSingleServer().setAddress(address);
         client = Redisson.create(config);
         service = new DistributedLockService(client);
@@ -67,6 +72,176 @@ class DistributedLockRedisIntegrationTest {
             future.get(4, TimeUnit.SECONDS);
         } finally { worker.shutdownNow(); }
         try (var ignored = service.acquire(key, 0, 1, TimeUnit.SECONDS, "busy")) { }
+    }
+
+    @Test void watchdogRenewsPastTimeoutAndReleasesAfterCompletion() throws Exception {
+        String key = namespace + "watchdog";
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (var handle = service.acquire(key, 0, -1, TimeUnit.SECONDS, "watchdog")) {
+            Thread.sleep(2600);
+            assertTrue(client.getLock(key).isHeldByCurrentThread());
+            assertTrue(worker.submit(() -> {
+                assertThrows(LockAcquireException.class, () -> service.acquire(key, 0, -1, TimeUnit.SECONDS, "watchdog"));
+                return true;
+            }).get(5, TimeUnit.SECONDS));
+        } finally {
+            worker.shutdownNow();
+        }
+        assertFalse(client.getLock(key).isLocked());
+    }
+
+    @Test void watchdogLockExpiresAfterClientShutdown() throws Exception {
+        String key = namespace + "watchdog-client-shutdown";
+        Config config = new Config();
+        config.setThreads(2).setNettyThreads(2).setLockWatchdogTimeout(1200);
+        config.useSingleServer().setAddress(System.getenv("DISTRIBUTED_LOCK_TEST_REDIS"));
+        RedissonClient stopped = Redisson.create(config);
+        try {
+            new DistributedLockService(stopped).acquire(key, 0, -1, TimeUnit.SECONDS, "watchdog-stop");
+        } finally { stopped.shutdown(); }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (client.getLock(key).isLocked() && System.nanoTime() - deadline < 0) Thread.sleep(50);
+        try (var ignored = service.acquire(key, 0, -1, TimeUnit.SECONDS, "watchdog-stop")) { }
+    }
+
+    @Test void lockHelperBalancesReentrantAcquisition() throws Exception {
+        var lock = client.getLock(namespace + "helper-reentrant");
+        lock.lock();
+        try {
+            assertEquals(1, lock.getHoldCount());
+            assertEquals("ok", RedissonLockUtils.tryLockAndDoTask(lock, 100, () -> {
+                assertEquals(2, lock.getHoldCount());
+                return "ok";
+            }));
+            assertEquals(1, lock.getHoldCount());
+        } finally { lock.unlock(); }
+        assertFalse(lock.isLocked());
+    }
+
+    @Test void interruptedOwnerReleasesLockAndKeepsInterruptStatus() throws Exception {
+        String key = namespace + "interrupted-handle";
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            assertTrue(worker.submit(() -> {
+                try (var ignored = service.acquire(key, 0, 10, TimeUnit.SECONDS, "interrupted")) {
+                    Thread.currentThread().interrupt();
+                }
+                return Thread.interrupted();
+            }).get(5, TimeUnit.SECONDS));
+            assertFalse(client.getLock(key).isLocked());
+        } finally { worker.shutdownNow(); }
+    }
+
+    @Test void distributedJobKeepsLockUntilAsyncWorkFinishes() throws Exception {
+        String key = namespace + "async-job";
+        ExecutorService jobThread = Executors.newSingleThreadExecutor();
+        ExecutorService dataThreads = Executors.newSingleThreadExecutor();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        var job = new TestJob(key, dataThreads, started, finish);
+        job.setRedissonClient(client);
+        try {
+            Future<?> task = jobThread.submit(job::runOnce);
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertFalse(task.isDone(), "job must await the asynchronous record");
+            var competitor = client.getLock(key);
+            boolean acquired = competitor.tryLock();
+            try { assertFalse(acquired, "job lock must remain held while async work runs"); }
+            finally { if (acquired) competitor.unlock(); }
+            finish.countDown();
+            task.get(5, TimeUnit.SECONDS);
+            assertFalse(client.getLock(key).isLocked());
+        } finally {
+            finish.countDown();
+            jobThread.shutdownNow();
+            dataThreads.shutdownNow();
+        }
+    }
+
+    @Test void distributedJobReleasesLockWhenExecutorRejects() {
+        String key = namespace + "rejected-job";
+        var job = new TestJob(key, task -> { throw new RejectedExecutionException("rejected"); },
+                new CountDownLatch(1), new CountDownLatch(1));
+        job.setRedissonClient(client);
+        assertThrows(RejectedExecutionException.class, job::runOnce);
+        assertFalse(client.getLock(key).isLocked());
+    }
+
+    @Test void interruptedJobKeepsLockUntilRunningRecordFinishes() throws Exception {
+        String key = namespace + "interrupted-job";
+        ExecutorService dataThreads = Executors.newSingleThreadExecutor();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        var job = new TestJob(key, dataThreads, started, finish);
+        job.setRedissonClient(client);
+        AtomicBoolean interruptedAtExit = new AtomicBoolean();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread jobThread = new Thread(() -> {
+            try { job.runOnce(); }
+            catch (Throwable e) { failure.set(e); }
+            finally { interruptedAtExit.set(Thread.currentThread().isInterrupted()); }
+        });
+        try {
+            jobThread.start();
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            jobThread.interrupt();
+            Thread.sleep(100);
+            assertTrue(jobThread.isAlive());
+            assertTrue(client.getLock(key).isLocked());
+            finish.countDown();
+            jobThread.join(5000);
+            assertFalse(jobThread.isAlive());
+            assertNull(failure.get());
+            assertTrue(interruptedAtExit.get());
+            assertFalse(client.getLock(key).isLocked());
+        } finally {
+            finish.countDown();
+            jobThread.interrupt();
+            jobThread.join(5000);
+            dataThreads.shutdownNow();
+        }
+    }
+
+    @Test void asyncStopSignalPreventsNextBatch() {
+        String key = namespace + "async-stop";
+        ExecutorService dataThreads = Executors.newSingleThreadExecutor();
+        AtomicInteger batchCount = new AtomicInteger();
+        var job = new TestJob(key, dataThreads, new CountDownLatch(1), new CountDownLatch(1)) {
+            @Override protected List<Integer> getBatchData(long startTime, int batchNo, int batchSize) {
+                batchCount.incrementAndGet();
+                return List.of(1);
+            }
+            @Override protected boolean processData(Integer data) { return false; }
+        };
+        job.setRedissonClient(client);
+        try {
+            job.runRepeated();
+            assertEquals(1, batchCount.get());
+            assertFalse(client.getLock(key).isLocked());
+        } finally { dataThreads.shutdownNow(); }
+    }
+
+    static class TestJob extends AbstractDistributionJob<Integer> {
+        private final String key;
+        private final Executor executor;
+        private final CountDownLatch started;
+        private final CountDownLatch finish;
+        TestJob(String key, Executor executor, CountDownLatch started, CountDownLatch finish) {
+            this.key = key; this.executor = executor; this.started = started; this.finish = finish;
+        }
+        void runOnce() { doTask(5000, true, 1); }
+        void runRepeated() { doTask(5000, false, 1); }
+        @Override protected String getJobLockKey() { return key; }
+        @Override protected Executor getExecutor(Integer data) { return executor; }
+        @Override protected List<Integer> getBatchData(long startTime, int batchNo, int batchSize) { return List.of(1); }
+        @Override protected boolean processData(Integer data) {
+            started.countDown();
+            try { return finish.await(5, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        }
+        @Override protected void autoControlCpuUsage() { }
+        @Override protected long getSleepByPerRecord() { return 0; }
+        @Override protected long getSleepByPerBatch() { return 0; }
     }
 
     @Test void wrongThreadCannotCloseHandleAndOwnerCanStillRelease() throws Exception {
@@ -144,6 +319,32 @@ class DistributedLockRedisIntegrationTest {
         }
     }
 
+    @Test void annotationWatchdogKeepsLockAcrossRenewal() throws Exception {
+        String id = namespace + "annotation-watchdog";
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        try (var context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(RedissonClient.class, () -> client, definition -> definition.setDestroyMethodName(""));
+            context.registerBean(WatchdogService.class, () -> new WatchdogService(started, finish));
+            context.register(DistributedLockConfiguration.class);
+            context.refresh();
+            Future<?> task = worker.submit(() -> context.getBean(WatchdogService.class).execute(id));
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            Thread.sleep(2600);
+            var lock = client.getLock(annotationKey(id));
+            boolean acquired = lock.tryLock();
+            try { assertFalse(acquired, "watchdog must keep annotation lock held"); }
+            finally { if (acquired) lock.unlock(); }
+            finish.countDown();
+            task.get(5, TimeUnit.SECONDS);
+            assertFalse(lock.isLocked());
+        } finally {
+            finish.countDown();
+            worker.shutdownNow();
+        }
+    }
+
     private static String annotationKey(String id) {
         var encoder = Base64.getUrlEncoder().withoutPadding();
         return ":" + encoder.encodeToString("order".getBytes(java.nio.charset.StandardCharsets.UTF_8))
@@ -165,6 +366,18 @@ class DistributedLockRedisIntegrationTest {
     static class InnerService {
         @DistributedLock(prefix = "", group = "order", key = "#p0", expire = 10, timeUnit = TimeUnit.SECONDS)
         public void execute(String id) { }
+    }
+
+    static class WatchdogService {
+        private final CountDownLatch started;
+        private final CountDownLatch finish;
+        WatchdogService(CountDownLatch started, CountDownLatch finish) { this.started = started; this.finish = finish; }
+        @DistributedLock(prefix = "", group = "order", key = "#p0", expire = -1)
+        public void execute(String id) {
+            started.countDown();
+            try { if (!finish.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("test timed out"); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+        }
     }
 
     @Test void concurrentContentionIsExclusive() throws Exception {

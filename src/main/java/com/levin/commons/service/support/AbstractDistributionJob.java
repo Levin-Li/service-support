@@ -17,6 +17,7 @@ import org.springframework.util.StringUtils;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -310,70 +311,81 @@ public abstract class AbstractDistributionJob<T> {
             }
 
             final AtomicBoolean isStop = new AtomicBoolean(false);
+            final Phaser pending = new Phaser(1);
 
-            for (T data : dataList) {
+            try {
+                for (T data : dataList) {
 
-                if (isStop.get()) {
-                    log.error("[ {} ] 第[ {} ]次批任务主动终止执行", getName(), counter.get());
-                    return;
-                }
-
-                if (isStatRatio()) {
-                    statHelper.onAlarm(30, 15, 0.5, (growthRatio, ratio) -> {
-                        log.info("[ {} ] 第[ {} ]次批任务执行 速率: {}, 同比上一个采样周期变化率: {}", getName(), counter.get(), ratio, growthRatio);
-                    });
-                }
-
-                //使用执行器
-                Optional.ofNullable(getExecutor(data))
-                        .orElse(Runnable::run)
-                        .execute(() ->
-                                        //尝试锁定记录，并且处理单条记录
-                                {
-                                    final String dataLockKey = getDataLockKey(data);
-
-                                    final boolean hasLock = tryLockAndDoTask(dataLockKey, () -> {
-                                        try {
-                                            //执行
-                                            isStop.set(!processData(data));
-
-                                            if (isStop.get()) {
-                                                log.info("[ {} ] 第[ {} ] 单条数据<<<{}>>> 后续主动终止任务执行。", getName(), counter.get(), getDataDesc(data));
-                                            }
-                                        } catch (Throwable e) {
-                                            isStop.set(onDataException(data, e));
-                                        }
-
-                                    });
-
-                                    //没有获取锁
-                                    if (!hasLock) {
-                                        onLockFail(data, dataLockKey);
-                                    }
-
-                                }
-                        );
-
-                //控制CPU使用率
-                autoControlCpuUsage();
-
-                try {
-                    //防止过快处理，占满CPU
-                    long sleep = getSleepByPerRecord();
-
-                    if (sleep > 0) {
-                        Thread.sleep(sleep);
+                    if (isStop.get()) {
+                        log.error("[ {} ] 第[ {} ]次批任务主动终止执行", getName(), counter.get());
+                        return;
                     }
-                } catch (InterruptedException e) {
-                    //如果被中断，退出循环
-                    break;
-                }
 
-                //如果已经超时，退出循环
-                if ((System.currentTimeMillis() - startTime) > timeoutMs) {
-                    log.warn("*** [ {} ] 第[ {} ]次批任务执行超时，退出执行。", getName(), counter.get());
-                    return;
+                    if (isStatRatio()) {
+                        statHelper.onAlarm(30, 15, 0.5, (growthRatio, ratio) -> {
+                            log.info("[ {} ] 第[ {} ]次批任务执行 速率: {}, 同比上一个采样周期变化率: {}", getName(), counter.get(), ratio, growthRatio);
+                        });
+                    }
+
+                    //使用执行器
+                    Executor executor = Optional.ofNullable(getExecutor(data)).orElse(Runnable::run);
+                    pending.register();
+                    AtomicBoolean taskCompleted = new AtomicBoolean(false);
+                    try {
+                        executor.execute(() -> {
+                            try {
+                                final String dataLockKey = getDataLockKey(data);
+                                final boolean hasLock = tryLockAndDoTask(dataLockKey, () -> {
+                                    try {
+                                        if (!processData(data)) {
+                                            isStop.set(true);
+                                            log.info("[ {} ] 第[ {} ] 单条数据<<<{}>>> 后续主动终止任务执行。", getName(), counter.get(), getDataDesc(data));
+                                        }
+                                    } catch (Throwable e) {
+                                        if (onDataException(data, e)) isStop.set(true);
+                                    }
+                                });
+                                if (!hasLock) {
+                                    onLockFail(data, dataLockKey);
+                                }
+                            } finally {
+                                if (taskCompleted.compareAndSet(false, true)) pending.arriveAndDeregister();
+                            }
+                        });
+                    } catch (RuntimeException | Error e) {
+                        if (taskCompleted.compareAndSet(false, true)) pending.arriveAndDeregister();
+                        throw e;
+                    }
+
+                    //控制CPU使用率
+                    autoControlCpuUsage();
+
+                    try {
+                        //防止过快处理，占满CPU
+                        long sleep = getSleepByPerRecord();
+
+                        if (sleep > 0) {
+                            Thread.sleep(sleep);
+                        }
+                    } catch (InterruptedException e) {
+                        //如果被中断，退出循环
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+
+                    //如果已经超时，退出循环
+                    if ((System.currentTimeMillis() - startTime) > timeoutMs) {
+                        log.warn("*** [ {} ] 第[ {} ]次批任务执行超时，退出执行。", getName(), counter.get());
+                        return;
+                    }
                 }
+            } finally {
+                // 任务锁必须覆盖已提交的所有记录处理，包括提前退出或线程中断的情况。
+                pending.arriveAndAwaitAdvance();
+            }
+
+            if (isStop.get() || Thread.currentThread().isInterrupted()) {
+                return;
             }
 
 
@@ -386,6 +398,7 @@ public abstract class AbstractDistributionJob<T> {
                 }
             } catch (InterruptedException e) {
                 //如果被中断，退出循环
+                Thread.currentThread().interrupt();
                 break;
             }
 

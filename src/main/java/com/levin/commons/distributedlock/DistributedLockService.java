@@ -19,9 +19,9 @@ public final class DistributedLockService {
     Handle acquire(String key, long acquireTimeout, long expire, TimeUnit unit, String remark, String method) {
         String businessRemark = remark == null || remark.isBlank() ? "操作正在进行中，请稍后重试" : remark;
         String context = "业务=" + businessRemark + "，锁标识=" + key + (method == null ? "" : "，方法=" + method);
-        if (key == null || key.isBlank() || unit == null || expire <= 0
-                || unit.toMillis(expire) <= 1) {
-            throw new IllegalArgumentException("锁键、等待时间或租期无效（租期换算后必须大于 1 毫秒）：" + context);
+        if (key == null || key.isBlank() || unit == null || (expire != -1 && (expire <= 0
+                || unit.toMillis(expire) <= 1))) {
+            throw new IllegalArgumentException("锁键、等待时间或租期无效（-1 表示自动续期，固定租期换算后必须大于 1 毫秒）：" + context);
         }
         RLock lock;
         try { lock = client.getLock(key); }
@@ -31,7 +31,8 @@ public final class DistributedLockService {
         }
         try {
             long wait = acquireTimeout <= 0 || unit.toMillis(acquireTimeout) == 0 ? 0 : acquireTimeout;
-            if (lock.tryLock(wait, expire, unit)) return new Handle(lock, context);
+            boolean acquired = expire == -1 ? lock.tryLock(wait, unit) : lock.tryLock(wait, expire, unit);
+            if (acquired) return new Handle(lock, context);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new LockInterruptedException(context, e);
@@ -48,6 +49,7 @@ public final class DistributedLockService {
         private Handle(RLock lock, String context) { this.lock = lock; this.context = context; }
         @Override public void close() {
             if (closed) return;
+            boolean interrupted = Thread.interrupted();
             try {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
@@ -57,6 +59,8 @@ public final class DistributedLockService {
                 }
             } catch (RuntimeException e) {
                 throw new LockBackendException("释放分布式锁失败：" + context, e);
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
             }
         }
     }

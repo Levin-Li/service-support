@@ -122,6 +122,24 @@ class DistributedLockTest {
         assertThrows(LockAcquireException.class, () -> service.acquire("key", 2, 30, TimeUnit.SECONDS, "busy"));
     }
 
+    @Test void watchdogModeUsesRedissonOverloadWithoutFixedLease() {
+        RLock lock = (RLock) Proxy.newProxyInstance(RLock.class.getClassLoader(), new Class<?>[]{RLock.class}, (proxy, method, args) -> {
+            if (method.getName().equals("tryLock")) {
+                assertEquals(2, args.length);
+                assertEquals(3L, args[0]);
+                assertEquals(TimeUnit.SECONDS, args[1]);
+                return true;
+            }
+            if (method.getName().equals("isHeldByCurrentThread")) return true;
+            if (method.getName().equals("unlock")) return null;
+            throw new UnsupportedOperationException(method.getName());
+        });
+        var service = new DistributedLockService(client(lock, new AtomicReference<>()));
+        try (var ignored = service.acquire("key", 3, -1, TimeUnit.SECONDS, "busy")) { }
+        assertThrows(IllegalArgumentException.class, () -> service.acquire("key", 0, 0, TimeUnit.SECONDS, "busy"));
+        assertThrows(IllegalArgumentException.class, () -> service.acquire("key", 0, -2, TimeUnit.SECONDS, "busy"));
+    }
+
     @Test void advisorResolvesExpressionRemarksAndTransactionGuard() {
         AtomicInteger attempts = new AtomicInteger(), releases = new AtomicInteger();
         AtomicReference<String> name = new AtomicReference<>();
